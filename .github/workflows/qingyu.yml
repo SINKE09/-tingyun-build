@@ -1,0 +1,1615 @@
+# 青屿记账 · iPhone / iOS 16+ · 原生 SwiftUI · 人民币
+# 保存为 .github/workflows/qingyu.yml 并提交。构建不需要任何密钥、证书或 Apple ID。
+# 源码均在此文件内。构建仅使用 Apple 工具链、系统 Python 和 GitHub 官方产物上传步骤。
+# 也可在安装了完整 Xcode 的 Mac 上，将此文件放进空目录，进入该目录后运行：
+# awk '/^        run: \|$/ {p=1;next} /^      - / {p=0} p {sub(/^          /, ""); print}' qingyu.yml | /bin/bash -e
+name: 青屿记账 · 构建 iPhone IPA
+on:
+  push:
+    paths:
+      - '.github/workflows/qingyu.yml'
+  workflow_dispatch:
+permissions: {}
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: 写入金额、账本与导入导出逻辑
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p Source QA
+          cat > Source/Core.swift <<'SWIFT'
+          import Foundation
+
+          enum Flow: String, CaseIterable, Identifiable, Codable {
+              case expense = "支出", income = "收入"
+              var id: String { rawValue }
+              var sign: String { self == .income ? "+" : "−" }
+          }
+
+          enum Pocket: String, Codable, CaseIterable, Identifiable {
+              case wechat = "微信", alipay = "支付宝", bank = "银行卡", cash = "现金", other = "其他账户"
+              var id: String { rawValue }
+          }
+
+          enum Tag: String, Codable, CaseIterable, Identifiable {
+              case meal = "餐饮", commute = "交通", shop = "购物", home = "居家"
+              case drinks = "茶饮", fun = "娱乐", health = "医疗", study = "学习"
+              case travel = "旅行", social = "人情", pet = "宠物", other = "其他支出"
+              case salary = "工资", bonus = "奖金", side = "兼职", fund = "理财"
+              case gift = "红包", refund = "退款", expenseClaim = "报销", extra = "其他收入"
+              var id: String { rawValue }
+              var flow: Flow {
+                  switch self {
+                  case .salary, .bonus, .side, .fund, .gift, .refund, .expenseClaim, .extra: return .income
+                  default: return .expense
+                  }
+              }
+              static func choices(_ flow: Flow) -> [Tag] { allCases.filter { $0.flow == flow } }
+          }
+
+          enum Dates {
+              static var cal: Calendar {
+                  var c = Calendar(identifier: .gregorian)
+                  c.locale = Locale(identifier: "zh_CN")
+                  return c
+              }
+              static func key(_ date: Date) -> String {
+                  let c = cal.dateComponents([.year, .month, .day], from: date)
+                  return String(format: "%04d-%02d-%02d", c.year!, c.month!, c.day!)
+              }
+              static func month(_ date: Date) -> String { String(key(date).prefix(7)) }
+              static func read(_ key: String) -> Date? {
+                  let bits = key.split(separator: "-", omittingEmptySubsequences: false)
+                  guard key.utf8.count == 10, bits.count == 3, let y = Int(bits[0]), (1900...2199).contains(y),
+                        let m = Int(bits[1]), (1...12).contains(m), let d = Int(bits[2]), (1...31).contains(d),
+                        let result = cal.date(from: DateComponents(year: y, month: m, day: d, hour: 12)),
+                        self.key(result) == key else { return nil }
+                  return result
+              }
+              static var limits: ClosedRange<Date> {
+                  let first = cal.startOfDay(for: read("1900-01-01")!)
+                  let last = cal.startOfDay(for: read("2199-12-31")!)
+                  return first...cal.date(byAdding: .day, value: 1, to: last)!.addingTimeInterval(-1)
+              }
+              static func first(_ date: Date) -> Date {
+                  cal.date(from: cal.dateComponents([.year, .month], from: date)) ?? date
+              }
+              static func move(_ date: Date, _ by: Int) -> Date {
+                  cal.date(byAdding: .month, value: by, to: first(date)) ?? date
+              }
+              static func caption(_ date: Date) -> String {
+                  "\(cal.component(.year, from: date)) 年 \(cal.component(.month, from: date)) 月"
+              }
+              static func dayTitle(_ key: String) -> String {
+                  guard let d = read(key) else { return key }
+                  let c = cal
+                  let prefix = c.isDateInToday(d) ? "今天  ·  " : (c.isDateInYesterday(d) ? "昨天  ·  " : "")
+                  let year = c.component(.year, from: d)
+                  let lead = year == c.component(.year, from: Date()) ? "" : "\(year)年"
+                  let weekday = ["日","一","二","三","四","五","六"][c.component(.weekday, from: d) - 1]
+                  return "\(prefix)\(lead)\(c.component(.month, from: d))月\(c.component(.day, from: d))日  周\(weekday)"
+              }
+          }
+
+          // 金额只以整数分运算。浮点数只用于图表和百分比。
+          enum Money {
+              static let limit = 99_999_999_999
+              static func cents(_ input: String) -> Int? {
+                  let fields = input.split(separator: ".", omittingEmptySubsequences: false)
+                  guard (1...2).contains(fields.count), (1...9).contains(fields[0].count),
+                        fields.allSatisfy({ $0.allSatisfy { $0.isASCII && $0.isNumber } }),
+                        let yuan = Int(fields[0]) else { return nil }
+                  let frac = fields.count == 2 ? String(fields[1]) : ""
+                  guard frac.count <= 2, let fen = Int((frac + "00").prefix(2)) else { return nil }
+                  let result = yuan * 100 + fen
+                  return result > 0 && result <= limit ? result : nil
+              }
+              static func enter(_ key: String, into value: String) -> String {
+                  if key == "←" { return String(value.dropLast()) }
+                  if key == "." { return value.contains(".") ? value : (value.isEmpty ? "0." : value + ".") }
+                  guard key.count == 1, "0123456789".contains(key) else { return value }
+                  if let ix = value.firstIndex(of: ".") {
+                      if value[ix...].count >= 3 { return value }
+                  } else {
+                      if value == "0" { return key }
+                      if value.count >= 9 { return value }
+                  }
+                  return value + key
+              }
+              static func plain(_ cents: Int) -> String {
+                  let a = abs(cents)
+                  return (cents < 0 ? "-" : "") + String(a / 100) + String(format: ".%02d", a % 100)
+              }
+              static func show(_ cents: Int, _ hide: Bool = false) -> String {
+                  if hide { return "••••" }
+                  let a = abs(cents)
+                  var s = String(a / 100)
+                  var tail = ""
+                  while s.count > 3 {
+                      tail = "," + String(s.suffix(3)) + tail
+                      s.removeLast(3)
+                  }
+                  return (cents < 0 ? "−¥" : "¥") + s + tail + String(format: ".%02d", a % 100)
+              }
+          }
+
+          struct Entry: Identifiable, Equatable, Codable {
+              var id = UUID()
+              var day: String
+              var tag: Tag
+              var pocket: Pocket
+              var cents: Int = 0
+              var note: String = ""
+              var month: String { String(day.prefix(7)) }
+              var flow: Flow { tag.flow }
+              func copiedToday() -> Entry {
+                  Entry(day: Dates.key(Date()), tag: tag, pocket: pocket, cents: cents, note: note)
+              }
+              func matches(_ q: String) -> Bool {
+                  q.isEmpty || [note, day, pocket.rawValue, tag.rawValue, flow.rawValue, Money.plain(cents)]
+                      .contains { $0.localizedCaseInsensitiveContains(q) }
+              }
+          }
+
+          struct Totals {
+              var income = 0
+              var expense = 0
+              var net: Int { income - expense }
+              init(_ rows: [Entry]) {
+                  for row in rows {
+                      if row.flow == .income { income += row.cents } else { expense += row.cents }
+                  }
+              }
+              func value(_ flow: Flow) -> Int { flow == .income ? income : expense }
+          }
+
+          struct DayGroup: Identifiable {
+              let id: String
+              let rows: [Entry]
+              static func make(_ rows: [Entry]) -> [DayGroup] {
+                  let groups = Dictionary(grouping: rows, by: { $0.day })
+                  return groups.keys.sorted(by: >).map { DayGroup(id: $0, rows: groups[$0] ?? []) }
+              }
+          }
+
+          enum BookError: LocalizedError {
+              case invalid, oversized, unavailable, missing
+              var errorDescription: String? {
+                  switch self {
+                  case .invalid: return "账本格式、日期或金额不正确。请选用青屿导出的完整 JSON 备份。"
+                  case .oversized: return "超过账本容量（64 MB 或 10 万笔）。请先导出备份。"
+                  case .unavailable: return "原账本读取失败，已暂停写入。请重启应用或从有效备份恢复。"
+                  case .missing: return "找不到这笔记录，请关闭后重试。"
+                  }
+              }
+          }
+
+          struct Book: Codable, Equatable {
+              var version = 1
+              var entries: [Entry] = []
+              var budgets: [String:Int] = [:]
+              static let maxBytes = 64 * 1024 * 1024
+              func rows(_ month: String) -> [Entry] { entries.filter { $0.month == month } }
+              mutating func put(_ row: Entry) {
+                  if let i = entries.firstIndex(where: { $0.id == row.id }) { entries[i] = row }
+                  else { entries.insert(row, at: 0) }
+              }
+              func checked() throws {
+                  guard entries.count <= 100_000, budgets.count <= 3600 else { throw BookError.oversized }
+                  guard version == 1 else { throw BookError.invalid }
+                  var ids = Set<UUID>()
+                  var days = Set<String>()
+                  for e in entries {
+                      guard (1...Money.limit).contains(e.cents), e.note.count <= 80, e.note.utf8.count <= 1024,
+                            ids.insert(e.id).inserted else { throw BookError.invalid }
+                      if days.insert(e.day).inserted && Dates.read(e.day) == nil { throw BookError.invalid }
+                  }
+                  for (m, value) in budgets {
+                      guard Dates.read(m + "-01") != nil, (1...Money.limit).contains(value) else { throw BookError.invalid }
+                  }
+              }
+              func encoded() throws -> Data {
+                  let encoder = JSONEncoder()
+                  encoder.outputFormatting = [.sortedKeys]
+                  let data = try encoder.encode(self)
+                  guard data.count <= Self.maxBytes else { throw BookError.oversized }
+                  return data
+              }
+              static func decode(_ data: Data) throws -> Book {
+                  guard data.count <= maxBytes else { throw BookError.oversized }
+                  guard let book = try? JSONDecoder().decode(Book.self, from: data) else { throw BookError.invalid }
+                  try book.checked()
+                  return book
+              }
+              static func read(_ url: URL) throws -> Book {
+                  if let n = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize, n > maxBytes { throw BookError.oversized }
+                  return try decode(Data(contentsOf: url))
+              }
+              func csv() -> Data {
+                  var text = "\u{feff}日期,收支,分类,账户,金额（元）,备注\r\n"
+                  for group in DayGroup.make(entries) {
+                      for e in group.rows {
+                          var note = e.note.replacingOccurrences(of: "\r", with: " ").replacingOccurrences(of: "\n", with: " ")
+                              .replacingOccurrences(of: "\"", with: "\"\"")
+                          if let first = note.trimmingCharacters(in: .whitespacesAndNewlines).first, "=+-@＝＋－＠".contains(first) {
+                              note = "'" + note
+                          }
+                          let line = [e.day, e.flow.rawValue, e.tag.rawValue, e.pocket.rawValue, Money.plain(e.cents), "\"" + note + "\""]
+                          text += line.joined(separator: ",") + "\r\n"
+                      }
+                  }
+                  return Data(text.utf8)
+              }
+          }
+          SWIFT
+      - name: 写入界面样式和本机存储
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > Source/Style.swift <<'SWIFT'
+          import SwiftUI
+          import UIKit
+
+          extension Color {
+              init(rgb: Int) {
+                  self.init(.sRGB, red: Double((rgb >> 16) & 255) / 255, green: Double((rgb >> 8) & 255) / 255,
+                            blue: Double(rgb & 255) / 255, opacity: 1)
+              }
+              static func adaptive(_ day: Int, _ night: Int) -> Color {
+                  Color(uiColor: UIColor { traits in
+                      let x = traits.userInterfaceStyle == .dark ? night : day
+                      return UIColor(red: CGFloat((x >> 16) & 255) / 255, green: CGFloat((x >> 8) & 255) / 255,
+                                     blue: CGFloat(x & 255) / 255, alpha: 1)
+                  })
+              }
+              static let mist = adaptive(0xF3F6F4, 0x0E181A)
+              static let paper = adaptive(0xFFFFFF, 0x182628)
+              static let ink = adaptive(0x142F33, 0xECF6F3)
+              static let jade = adaptive(0x08776B, 0x69E0C4)
+              static let coral = adaptive(0xB55137, 0xFF9C7F)
+              static let sea = Color(rgb: 0x075C58)
+              static let foam = Color(rgb: 0xA8F2D2)
+          }
+
+          extension Tag {
+              var symbol: String {
+                  switch self {
+                  case .meal: return "fork.knife"
+                  case .commute: return "tram.fill"
+                  case .shop: return "bag.fill"
+                  case .home: return "house.fill"
+                  case .drinks: return "cup.and.saucer.fill"
+                  case .fun: return "gamecontroller.fill"
+                  case .health: return "cross.case.fill"
+                  case .study: return "book.fill"
+                  case .travel: return "airplane"
+                  case .social: return "person.2.fill"
+                  case .pet: return "pawprint.fill"
+                  case .other: return "ellipsis.circle.fill"
+                  case .salary: return "briefcase.fill"
+                  case .bonus: return "star.fill"
+                  case .side: return "laptopcomputer"
+                  case .fund: return "chart.line.uptrend.xyaxis"
+                  case .gift: return "gift.fill"
+                  case .refund: return "arrow.uturn.backward.circle.fill"
+                  case .expenseClaim: return "doc.text.fill"
+                  case .extra: return "plus.circle.fill"
+                  }
+              }
+              var hue: Color {
+                  switch self {
+                  case .meal, .bonus: return .adaptive(0xC66B1C, 0xF6BB7E)
+                  case .commute, .side: return .adaptive(0x376FD0, 0x8CB5FF)
+                  case .shop, .gift: return .adaptive(0xC04F77, 0xFF94B7)
+                  case .home, .salary: return .jade
+                  case .drinks, .extra: return .adaptive(0x98633B, 0xDBAA7E)
+                  case .fun, .fund: return .adaptive(0x7650C1, 0xC7A4FF)
+                  case .health, .refund: return .coral
+                  case .study, .expenseClaim: return .adaptive(0x34849E, 0x86D3ED)
+                  case .travel: return .adaptive(0x53852B, 0xBAE478)
+                  case .social: return .adaptive(0xAD518D, 0xF2A2DB)
+                  case .pet: return .adaptive(0xA17B09, 0xFAD365)
+                  case .other: return .adaptive(0x66768A, 0xCAD4E5)
+                  }
+              }
+          }
+
+          extension View {
+              func panel(_ inset: CGFloat = 16) -> some View {
+                  self.padding(inset).background(Color.paper, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                      .shadow(color: .black.opacity(0.025), radius: 10, y: 4)
+              }
+              func roundType(_ n: CGFloat, weight: Font.Weight = .semibold) -> some View {
+                  self.font(.system(size: n, weight: weight, design: .rounded)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.48)
+              }
+          }
+
+          struct SoftTap: ButtonStyle {
+              func makeBody(configuration: Configuration) -> some View {
+                  configuration.label.scaleEffect(configuration.isPressed ? 0.96 : 1)
+                      .opacity(configuration.isPressed ? 0.72 : 1)
+                      .animation(.easeOut(duration: 0.13), value: configuration.isPressed)
+              }
+          }
+
+          struct ActionStyle: ButtonStyle {
+              @Environment(\.isEnabled) private var enabled
+              let muted: Bool
+              init(muted: Bool = false) { self.muted = muted }
+              func makeBody(configuration: Configuration) -> some View {
+                  configuration.label.font(.headline).frame(maxWidth: .infinity).frame(height: 52)
+                      .foregroundColor(muted ? .jade : .white)
+                      .background(muted ? Color.jade.opacity(0.1) : Color.sea, in: RoundedRectangle(cornerRadius: 17, style: .continuous))
+                      .opacity(enabled ? (configuration.isPressed ? 0.73 : 1) : 0.42)
+              }
+          }
+
+          struct TagGlyph: View {
+              let tag: Tag
+              var selected = false
+              var size: CGFloat = 42
+              var body: some View {
+                  Image(systemName: tag.symbol).font(.system(size: size * 0.43, weight: .semibold))
+                      .frame(width: size, height: size)
+                      .foregroundColor(selected ? .white : tag.hue)
+                      .background(selected ? Color.sea : tag.hue.opacity(0.12), in: Circle())
+                      .accessibilityHidden(true)
+              }
+          }
+
+          // 与应用图标呼应的海面、岛屿和日落。
+          struct Cove: View {
+              var body: some View {
+                  Canvas { ctx, size in
+                      let w = size.width, h = size.height
+                      func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x*w, y: y*h) }
+                      let center = p(0.83, 0.32), r = min(w * 0.065, h * 0.15)
+                      for i in (1...3).reversed() {
+                          let radius = r * CGFloat(i)
+                          let box = CGRect(x: center.x-radius, y: center.y-radius, width: 2*radius, height: 2*radius)
+                          let paint = i == 1 ? Color(rgb: 0xFFDE9B) : Color.foam.opacity(0.08)
+                          ctx.fill(Path(ellipseIn: box), with: .color(paint))
+                      }
+                      var island = Path()
+                      island.move(to: p(0.38, 0.71))
+                      island.addCurve(to: p(0.79, 0.49), control1: p(0.61, 0.69), control2: p(0.68, 0.34))
+                      island.addCurve(to: p(1.04, 0.34), control1: p(0.91, 0.65), control2: p(0.98, 0.33))
+                      island.addLine(to: p(1.04,1)); island.addLine(to: p(0.38,1)); island.closeSubpath()
+                      ctx.fill(island, with: .color(Color.foam.opacity(0.28)))
+                      var tide = Path()
+                      tide.move(to: p(0,0.7))
+                      tide.addCurve(to: p(1,0.53), control1: p(0.38,0.54), control2: p(0.74,0.82))
+                      tide.addLine(to: p(1,1)); tide.addLine(to: p(0,1)); tide.closeSubpath()
+                      ctx.fill(tide, with: .color(Color(rgb: 0x0B4145).opacity(0.71)))
+                  }.accessibilityHidden(true).allowsHitTesting(false)
+              }
+          }
+
+          struct BlankPanel: View {
+              let icon: String
+              let title: String
+              let hint: String
+              var body: some View {
+                  VStack(spacing: 9) {
+                      Image(systemName: icon).font(.title2).foregroundColor(.jade)
+                          .frame(width: 56, height: 56).background(Color.jade.opacity(0.09), in: Circle())
+                      Text(title).font(.headline).foregroundColor(.ink)
+                      Text(hint).font(.subheadline).foregroundColor(.secondary).multilineTextAlignment(.center)
+                  }.frame(maxWidth: .infinity).padding(.vertical, 20).panel()
+              }
+          }
+          SWIFT
+          cat > Source/Store.swift <<'SWIFT'
+          import Foundation
+          import SwiftUI
+          import UIKit
+
+          @MainActor
+          final class Ledger: ObservableObject {
+              @Published private(set) var book = Book()
+              @Published private(set) var blocked = false
+              @Published var month = Dates.first(Date())
+              @Published var masked = UserDefaults.standard.bool(forKey: "hidden") {
+                  didSet { UserDefaults.standard.set(masked, forKey: "hidden") }
+              }
+              var monthKey: String { Dates.month(month) }
+              var monthly: [Entry] { book.rows(monthKey) }
+              var budget: Int? { book.budgets[monthKey] }
+              var lastPocket: Pocket { book.entries.first?.pocket ?? .wechat }
+              var lastExpense: Tag { book.entries.first(where: { $0.flow == .expense })?.tag ?? .meal }
+              func show(_ value: Int) -> String { Money.show(value, masked) }
+              var defaultDay: Date { monthKey == Dates.month(Date()) ? Date() : month }
+              func blank() -> Entry { Entry(day: Dates.key(defaultDay), tag: lastExpense, pocket: lastPocket) }
+              private let url: URL
+              init() {
+                  let fm = FileManager.default
+                  let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                  url = base.appendingPathComponent("Qingyu-v1.json")
+                  do {
+                      try fm.createDirectory(at: base, withIntermediateDirectories: true)
+                      let files = try fm.contentsOfDirectory(atPath: base.path)
+                      if files.contains(url.lastPathComponent) { book = try Book.read(url) }
+                  } catch { blocked = true }
+              }
+              private func persist(_ next: Book, restoring: Bool = false) throws {
+                  guard !blocked || restoring else { throw BookError.unavailable }
+                  guard next.entries.count <= 100_000 else { throw BookError.oversized }
+                  let bytes = try next.encoded()
+                  try bytes.write(to: url, options: [.atomic, .completeFileProtection])
+                  book = next
+                  blocked = false
+              }
+              func save(_ row: Entry) throws {
+                  guard (1...Money.limit).contains(row.cents), row.note.count <= 80, row.note.utf8.count <= 1024,
+                        Dates.read(row.day) != nil else { throw BookError.invalid }
+                  var next = book
+                  next.put(row)
+                  try persist(next)
+                  if row.month != monthKey, let day = Dates.read(row.day) { month = Dates.first(day) }
+              }
+              func delete(_ row: Entry) throws {
+                  var next = book
+                  guard let i = next.entries.firstIndex(where: { $0.id == row.id }) else { throw BookError.missing }
+                  next.entries.remove(at: i)
+                  try persist(next)
+              }
+              func setBudget(_ amount: Int?) throws {
+                  if let n = amount, !(1...Money.limit).contains(n) { throw BookError.invalid }
+                  var next = book
+                  next.budgets[monthKey] = amount
+                  try persist(next)
+              }
+              func restore(_ backup: Book) throws {
+                  try backup.checked()
+                  try persist(backup, restoring: true)
+                  if let row = backup.entries.first, let date = Dates.read(row.day) { month = Dates.first(date) }
+              }
+          }
+          SWIFT
+      - name: 写入主界面、月份与收支明细
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > Source/Qingyu.swift <<'SWIFT'
+          import SwiftUI
+          import UIKit
+
+          @main
+          struct Qingyu: App {
+              @StateObject private var ledger = Ledger()
+              @Environment(\.scenePhase) private var phase
+              var body: some Scene {
+                  WindowGroup {
+                      RootView().environmentObject(ledger)
+                          .environment(\.locale, Locale(identifier: "zh_CN"))
+                          .environment(\.calendar, Dates.cal)
+                          .tint(.jade)
+                          .overlay {
+                              if phase == .background {
+                                  ZStack {
+                                      Color.sea.ignoresSafeArea()
+                                      Label("青屿记账", systemImage: "sun.horizon.fill").font(.title.bold()).foregroundColor(.foam)
+                                  }
+                              }
+                          }
+                  }
+              }
+          }
+
+          enum Page: Int, CaseIterable, Identifiable {
+              case journal, report, find, settings
+              var id: Int { rawValue }
+              var title: String { ["明细", "统计", "搜索", "我的"][rawValue] }
+              var icon: String { ["list.bullet.rectangle", "chart.bar.fill", "magnifyingglass", "person.crop.circle"][rawValue] }
+          }
+
+          enum Modal: Identifiable {
+              case editor(Entry, Bool), budget, calendar
+              var id: String {
+                  switch self {
+                  case .editor(let e, _): return e.id.uuidString
+                  case .budget: return "budget"
+                  case .calendar: return "calendar"
+                  }
+              }
+          }
+
+          struct RootView: View {
+              @EnvironmentObject private var db: Ledger
+              @State private var page = Page.journal
+              @State private var modal: Modal?
+              @State private var query = ""
+              @State private var category: Tag?
+              @State private var allMonths = true
+              private func open(_ row: Entry, _ editing: Bool) { modal = .editor(row, editing) }
+              var body: some View {
+                  VStack(spacing: 0) {
+                      if db.blocked {
+                          Text("原账本暂时无法读取，已暂停写入。请重启应用，或在「我的」恢复备份。")
+                              .font(.footnote).padding(12).frame(maxWidth: .infinity).background(Color.coral.opacity(0.13))
+                      }
+                      if page != .settings { topBar }
+                      Group {
+                          switch page {
+                          case .journal:
+                              Journal(open: open, plan: { modal = .budget })
+                          case .report:
+                              Report { tag in
+                                  query = ""; category = tag; allMonths = false; page = .find
+                              }
+                          case .find:
+                              FinderView(query: $query, category: $category, allMonths: $allMonths, open: open)
+                          case .settings:
+                              SettingsView { modal = .budget }
+                          }
+                      }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                      dock
+                  }
+                  .background(Color.mist.ignoresSafeArea())
+                  .sheet(item: $modal) { item in
+                      switch item {
+                      case .editor(let row, let isEdit):
+                          Editor(row: row, editing: isEdit) {
+                              page = .journal
+                          }.presentationDragIndicator(.visible)
+                      case .budget:
+                          BudgetView(current: db.budget).presentationDetents([.large]).presentationDragIndicator(.visible)
+                      case .calendar:
+                          MonthSelector(current: db.month).presentationDetents([.height(370), .large]).presentationDragIndicator(.visible)
+                      }
+                  }
+              }
+              private var topBar: some View {
+                  HStack(spacing: 8) {
+                      Button { modal = .calendar } label: {
+                          HStack(spacing: 7) {
+                              Text(Dates.caption(db.month)).font(.title3.bold()).lineLimit(1).minimumScaleFactor(0.75)
+                              Image(systemName: "chevron.down").font(.caption.bold())
+                          }.foregroundColor(.ink).frame(minHeight: 44)
+                      }.accessibilityHint("选择年月")
+                      Spacer(minLength: 0)
+                      if db.monthKey != Dates.month(Date()) {
+                          Button("本月") { db.month = Dates.first(Date()) }.font(.subheadline.bold())
+                      }
+                      HStack(spacing: 0) {
+                          arrow(-1); arrow(1)
+                      }.background(Color.paper, in: Capsule())
+                  }.padding(.horizontal, 18).padding(.vertical, 6)
+              }
+              private func arrow(_ n: Int) -> some View {
+                  let target = Dates.move(db.month,n)
+                  return Button { db.month = target } label: {
+                      Image(systemName: n == 1 ? "chevron.right" : "chevron.left")
+                          .font(.system(size: 14, weight: .bold)).frame(width: 44, height: 44).contentShape(Rectangle())
+                  }.disabled(!Dates.limits.contains(target)).accessibilityLabel(n == 1 ? "下个月" : "上个月")
+              }
+              private func tab(_ p: Page) -> some View {
+                  Button { page = p } label: {
+                      VStack(spacing: 4) {
+                          Image(systemName: p.icon).font(.system(size: 19, weight: .semibold)).frame(height: 23)
+                          Text(p.title).font(.caption2.bold())
+                      }.frame(maxWidth: .infinity, minHeight: 50).contentShape(Rectangle())
+                          .foregroundColor(page == p ? Color.jade : Color.secondary)
+                  }.accessibilityAddTraits(page == p ? .isSelected : [])
+              }
+              private var dock: some View {
+                  HStack(spacing: 2) {
+                      tab(.journal); tab(.report)
+                      Button {
+                          UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                          open(db.blank(), false)
+                      } label: {
+                          Image(systemName: "plus").font(.system(size: 24, weight: .bold)).foregroundColor(.white)
+                              .frame(width: 62, height: 51)
+                              .background(LinearGradient(colors: [Color(rgb: 0x129A81), .sea], startPoint: .topLeading, endPoint: .bottomTrailing), in: RoundedRectangle(cornerRadius: 19, style: .continuous))
+                              .shadow(color: Color.sea.opacity(0.24), radius: 7, y: 4)
+                      }.disabled(db.blocked).accessibilityLabel("记一笔")
+                      tab(.find); tab(.settings)
+                  }.buttonStyle(SoftTap()).padding(.horizontal,12).padding(.vertical,9)
+                      .background(.ultraThinMaterial).overlay(alignment: .top) { Divider().opacity(0.5) }
+              }
+          }
+
+          struct MonthSelector: View {
+              @EnvironmentObject private var db: Ledger
+              @Environment(\.dismiss) private var dismiss
+              @State private var year: Int
+              init(current: Date) { _year = State(initialValue: Dates.cal.component(.year, from: current)) }
+              var body: some View {
+                  VStack(spacing: 18) {
+                      HStack {
+                          Button { year -= 1 } label: { Image(systemName: "chevron.left").frame(width: 44, height: 44) }.disabled(year == 1900)
+                          Spacer()
+                          Text(String(year) + " 年").font(.title2.bold())
+                          Spacer()
+                          Button { year += 1 } label: { Image(systemName: "chevron.right").frame(width: 44, height: 44) }.disabled(year == 2199)
+                      }
+                      LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 4), spacing: 10) {
+                          ForEach(1...12, id: \.self) { i in
+                              let key = String(format: "%04d-%02d", year, i)
+                              let active = db.monthKey == key
+                              Button {
+                                  if let day = Dates.read(key + "-01") { db.month = Dates.first(day) }
+                                  dismiss()
+                              } label: {
+                                  Text("\(i) 月").bold().frame(maxWidth: .infinity, minHeight: 44)
+                                      .foregroundColor(active ? .white : .ink)
+                                      .background(active ? Color.sea : Color.mist, in: Capsule())
+                              }
+                          }
+                      }
+                      Button("回到本月") { db.month = Dates.first(Date()); dismiss() }.buttonStyle(ActionStyle(muted: true))
+                  }.padding(20)
+              }
+          }
+          SWIFT
+          cat > Source/Journal.swift <<'SWIFT'
+          import SwiftUI
+
+          struct Journal: View {
+              @EnvironmentObject private var db: Ledger
+              let open: (Entry, Bool) -> Void
+              let plan: () -> Void
+              var body: some View {
+                  let rows = db.monthly
+                  let totals = Totals(rows)
+                  ScrollView {
+                      LazyVStack(spacing: 16) {
+                          BalanceCard(totals: totals)
+                          BudgetStrip(spent: totals.expense, plan: plan)
+                          HStack {
+                              Text("收支明细").font(.headline).foregroundColor(.ink)
+                              Spacer()
+                              Text("共 \(rows.count) 笔").font(.footnote).foregroundColor(.secondary)
+                          }.padding(.top, 4)
+                          if rows.isEmpty {
+                              Button { open(db.blank(), false) } label: {
+                                  BlankPanel(icon: "square.and.pencil", title: "记下这个月的第一笔", hint: "点这里或下方 ＋，选分类、输入金额即可。")
+                              }.buttonStyle(SoftTap()).disabled(db.blocked)
+                          } else {
+                              Feed(rows: rows, open: open)
+                          }
+                      }.padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 24)
+                  }.id(db.monthKey)
+              }
+          }
+
+          struct BalanceCard: View {
+              @EnvironmentObject private var db: Ledger
+              let totals: Totals
+              var body: some View {
+                  VStack(alignment: .leading, spacing: 0) {
+                      HStack(spacing: 7) {
+                          Text("月结余").font(.subheadline.weight(.medium))
+                          Button { db.masked.toggle() } label: {
+                              Image(systemName: db.masked ? "eye.slash" : "eye").font(.subheadline).frame(width: 40, height: 40)
+                          }.accessibilityLabel(db.masked ? "显示金额" : "隐藏金额")
+                      }.foregroundColor(Color.white.opacity(0.9))
+                      HStack(spacing: 0) {
+                          Text(db.show(totals.net)).roundType(38, weight: .bold)
+                          Spacer(minLength: 56)
+                      }
+                      Spacer(minLength: 38)
+                      HStack(spacing: 14) {
+                          subtotal("收入", value: totals.income, arrow: "arrow.down.left", hue: .foam)
+                          Rectangle().fill(Color.white.opacity(0.22)).frame(width: 1, height: 34)
+                          subtotal("支出", value: totals.expense, arrow: "arrow.up.right", hue: Color(rgb: 0xFFCC9C))
+                      }
+                  }.padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 18).foregroundColor(.white)
+                      .background {
+                          ZStack {
+                              LinearGradient(colors: [Color(rgb: 0x103B43), Color(rgb: 0x08786E)], startPoint: .topLeading, endPoint: .bottomTrailing)
+                              Cove()
+                          }
+                      }.clipShape(RoundedRectangle(cornerRadius: 27, style: .continuous))
+                      .shadow(color: Color.sea.opacity(0.14), radius: 9, y: 5)
+              }
+              private func subtotal(_ title: String, value: Int, arrow: String, hue: Color) -> some View {
+                  VStack(alignment: .leading, spacing: 5) {
+                      Label(title, systemImage: arrow).font(.caption.weight(.medium)).foregroundColor(hue)
+                      Text(db.show(value)).roundType(19)
+                  }.frame(maxWidth: .infinity, alignment: .leading)
+              }
+          }
+
+          struct BudgetStrip: View {
+              @EnvironmentObject private var db: Ledger
+              let spent: Int
+              let plan: () -> Void
+              var body: some View {
+                  Button(action: plan) {
+                      VStack(alignment: .leading, spacing: 12) {
+                          HStack(spacing: 10) {
+                              Image(systemName: "target").foregroundColor(.jade)
+                              Text("月预算").font(.subheadline.bold()).foregroundColor(.ink)
+                              Spacer()
+                              if let b = db.budget {
+                                  Text((spent > b ? "超出 " : "剩余 ") + db.show(abs(b - spent)))
+                                      .roundType(15).foregroundColor(spent > b ? .coral : .jade)
+                              } else {
+                                  Text("设个额度").font(.subheadline.weight(.medium)).foregroundColor(.jade)
+                              }
+                              Image(systemName: "chevron.right").font(.caption.bold()).foregroundColor(.secondary)
+                          }
+                          if let b = db.budget {
+                              ProgressView(value: min(1.0, Double(spent) / Double(b))).tint(spent > b ? .coral : .jade)
+                              HStack {
+                                  Text("已用 " + db.show(spent))
+                                  Spacer()
+                                  Text("预算 " + db.show(b))
+                              }.font(.caption).foregroundColor(.secondary).lineLimit(1).minimumScaleFactor(0.6)
+                          }
+                      }.panel()
+                  }.buttonStyle(SoftTap()).disabled(db.blocked)
+              }
+          }
+
+          struct Feed: View {
+              @EnvironmentObject private var db: Ledger
+              let rows: [Entry]
+              let open: (Entry, Bool) -> Void
+              var body: some View {
+                  ForEach(DayGroup.make(rows)) { group in
+                      VStack(spacing: 0) {
+                          let sums = Totals(group.rows)
+                          HStack(spacing: 5) {
+                              Text(Dates.dayTitle(group.id)).fontWeight(.semibold)
+                              Spacer(minLength: 3)
+                              if sums.income > 0 { Text("收 " + db.show(sums.income)) }
+                              if sums.expense > 0 { Text("支 " + db.show(sums.expense)) }
+                          }.font(.caption).lineLimit(1).minimumScaleFactor(0.6).foregroundColor(.secondary).padding(.bottom, 8)
+                          ForEach(group.rows) { row in
+                              Button { open(row, true) } label: { EntryLine(row: row) }.buttonStyle(SoftTap())
+                                  .contextMenu {
+                                      Button { open(row, true) } label: { Label("编辑或删除", systemImage: "pencil") }
+                                      Button { open(row.copiedToday(), false) } label: { Label("复制到今天", systemImage: "doc.on.doc") }
+                                  }
+                              if row.id != group.rows.last?.id { Divider().padding(.leading, 54).opacity(0.5) }
+                          }
+                      }.panel(14)
+                  }
+              }
+          }
+
+          struct EntryLine: View {
+              @EnvironmentObject private var db: Ledger
+              let row: Entry
+              var body: some View {
+                  HStack(spacing: 12) {
+                      TagGlyph(tag: row.tag)
+                      VStack(alignment: .leading, spacing: 5) {
+                          Text(row.note.isEmpty ? row.tag.rawValue : row.note).font(.body.weight(.medium)).lineLimit(1).foregroundColor(.ink)
+                          Text((row.note.isEmpty ? "" : row.tag.rawValue + " · ") + row.pocket.rawValue)
+                              .font(.caption).lineLimit(1).foregroundColor(.secondary)
+                      }
+                      Spacer(minLength: 2)
+                      Text(row.flow.sign + db.show(row.cents)).roundType(18).layoutPriority(1)
+                          .foregroundColor(row.flow == .income ? .jade : .ink)
+                  }.padding(.vertical, 10).contentShape(Rectangle())
+              }
+          }
+          SWIFT
+      - name: 写入记账键盘和预算功能
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > Source/Editor.swift <<'SWIFT'
+          import SwiftUI
+          import UIKit
+
+          struct AmountField: View {
+              @Binding var text: String
+              let label: String
+              var body: some View {
+                  HStack(alignment: .center, spacing: 10) {
+                      VStack(alignment: .leading, spacing: 2) {
+                          Text(label).font(.caption).foregroundColor(.secondary)
+                          HStack(alignment: .firstTextBaseline, spacing: 6) {
+                              Text("¥").font(.title2.bold()).foregroundColor(.jade)
+                              Text(text.isEmpty ? "0.00" : text).roundType(38, weight: .bold)
+                                  .foregroundColor(text.isEmpty ? Color.secondary : .ink)
+                          }
+                      }
+                      Spacer(minLength: 0)
+                      Button { text = "" } label: {
+                          Image(systemName: "xmark.circle.fill").foregroundColor(.secondary).frame(width: 44, height: 44)
+                      }.opacity(text.isEmpty ? 0 : 1).disabled(text.isEmpty).accessibilityLabel("清空金额")
+                  }.padding(.horizontal, 8)
+              }
+          }
+
+          struct NumberPad: View {
+              @Binding var value: String
+              let keys = ["1","2","3","4","5","6","7","8","9",".","0","←"]
+              var body: some View {
+                  LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 7) {
+                      ForEach(keys, id: \.self) { key in
+                          Button {
+                              value = Money.enter(key, into: value)
+                          } label: {
+                              Group {
+                                  if key == "←" { Image(systemName: "delete.left").font(.title3) }
+                                  else { Text(key).roundType(23) }
+                              }.frame(maxWidth: .infinity, minHeight: 46).foregroundColor(.ink)
+                                  .background(Color.paper, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                          }.buttonStyle(SoftTap()).accessibilityLabel(key == "←" ? "退格" : (key == "." ? "小数点" : key))
+                      }
+                  }
+              }
+          }
+
+          struct Editor: View {
+              @EnvironmentObject private var db: Ledger
+              @Environment(\.dismiss) private var dismiss
+              @FocusState private var writing: Bool
+              let original: Entry
+              let editing: Bool
+              let saved: () -> Void
+              @State private var draft: Entry
+              @State private var amount: String
+              @State private var day: Date
+              @State private var message = ""
+              @State private var failure = false
+              @State private var removing = false
+              @State private var selectingDay = false
+              @State private var justSaved = false
+              @State private var discard = false
+              @State private var busy = false
+              init(row: Entry, editing: Bool, saved: @escaping () -> Void) {
+                  self.original = row; self.editing = editing; self.saved = saved
+                  _draft = State(initialValue: row)
+                  _amount = State(initialValue: row.cents > 0 ? Money.plain(row.cents) : "")
+                  _day = State(initialValue: Dates.read(row.day) ?? Date())
+              }
+              private var changed: Bool {
+                  if !editing { return !amount.isEmpty || !draft.note.isEmpty }
+                  return draft != original || Dates.key(day) != original.day || Money.cents(amount) != original.cents
+              }
+              private var flow: Binding<Flow> {
+                  Binding(get: { draft.flow }, set: { f in
+                      if f != draft.flow { draft.tag = f == .income ? .salary : db.lastExpense }
+                  })
+              }
+              var body: some View {
+                  VStack(spacing: 8) {
+                      HStack {
+                          Button("取消") { if changed { discard = true } else { dismiss() } }.foregroundColor(.secondary)
+                          Spacer()
+                          Text(editing ? "编辑账目" : (justSaved ? "已保存 · 再记一笔" : "记一笔")).font(.headline).foregroundColor(.ink)
+                          Spacer()
+                          if editing {
+                              Button(role: .destructive) { removing = true } label: {
+                                  Image(systemName: "trash").frame(width: 38, height: 40)
+                              }.accessibilityLabel("删除账目")
+                          } else {
+                              Button("今天") { day = Date() }
+                          }
+                      }.frame(minHeight: 42).padding(.horizontal, 4)
+                      Picker("收支类型", selection: flow) {
+                          ForEach(Flow.allCases) { f in Text(f.rawValue).tag(f) }
+                      }.pickerStyle(.segmented)
+                      AmountField(text: $amount, label: draft.flow.rawValue + "金额（元）").padding(.top, 2)
+                          .contentShape(Rectangle()).onTapGesture { writing = false }
+                      ScrollView {
+                          VStack(spacing: 10) {
+                              tagGrid
+                              metadata
+                              if writing {
+                                  Button("完成备注") { writing = false }.buttonStyle(ActionStyle(muted: true))
+                              } else { NumberPad(value: $amount) }
+                          }.padding(.vertical, 3)
+                      }.scrollDismissesKeyboard(.interactively)
+                      if !writing {
+                          HStack(spacing: 10) {
+                              if !editing {
+                                  Button("再记一笔") { commit(again: true) }.buttonStyle(ActionStyle(muted: true))
+                              }
+                              Button(editing ? "保存修改" : "保存") { commit(again: false) }.buttonStyle(ActionStyle())
+                          }.disabled(Money.cents(amount) == nil || busy).padding(.bottom, 5)
+                      }
+                  }.padding(.horizontal, 16).padding(.top, 16).background(Color.mist.ignoresSafeArea())
+                      .interactiveDismissDisabled(changed)
+                      .alert("账目未保存", isPresented: $failure) { Button("知道了", role: .cancel) {} } message: { Text(message) }
+                      .confirmationDialog("删除这笔账目？", isPresented: $removing, titleVisibility: .visible) {
+                          Button("确认删除", role: .destructive) {
+                              do { try db.delete(original); dismiss() } catch { fail(error) }
+                          }
+                          Button("取消", role: .cancel) {}
+                      } message: { Text("删除后不可撤销。") }
+                      .confirmationDialog("放弃未保存的修改？", isPresented: $discard, titleVisibility: .visible) {
+                          Button("放弃修改", role: .destructive) { dismiss() }
+                          Button("继续编辑", role: .cancel) {}
+                      }
+                      .sheet(isPresented: $selectingDay) { datePicker }
+                      .toolbar {
+                          ToolbarItemGroup(placement: .keyboard) {
+                              Spacer()
+                              Button("完成") { writing = false }
+                          }
+                      }
+              }
+              private var tagGrid: some View {
+                  LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: 4), spacing: 8) {
+                      ForEach(Tag.choices(draft.flow)) { tag in
+                          let on = draft.tag == tag
+                          Button {
+                              draft.tag = tag
+                              writing = false
+                          } label: {
+                              VStack(spacing: 3) {
+                                  TagGlyph(tag: tag, selected: on, size: 35)
+                                  Text(tag.rawValue).font(.caption.weight(on ? .bold : .regular)).foregroundColor(on ? .jade : .ink)
+                                      .lineLimit(1).minimumScaleFactor(0.8)
+                              }.frame(maxWidth: .infinity).contentShape(Rectangle())
+                          }.buttonStyle(SoftTap()).accessibilityAddTraits(on ? .isSelected : [])
+                      }
+                  }
+              }
+              private var metadata: some View {
+                  VStack(spacing: 0) {
+                      HStack {
+                          Button { writing = false; selectingDay = true } label: {
+                              Label(Dates.cal.isDateInToday(day) ? "今天" : Dates.key(day), systemImage: "calendar")
+                          }
+                          Spacer()
+                          Menu {
+                              Picker("账户", selection: $draft.pocket) {
+                                  ForEach(Pocket.allCases) { p in Text(p.rawValue).tag(p) }
+                              }
+                          } label: {
+                              Label(draft.pocket.rawValue, systemImage: "creditcard")
+                          }
+                      }.font(.subheadline.weight(.medium)).frame(minHeight: 40)
+                      Divider()
+                      HStack(spacing: 10) {
+                          Image(systemName: "square.and.pencil").font(.subheadline).foregroundColor(.secondary)
+                          TextField("写点备注（选填）", text: $draft.note).font(.subheadline).focused($writing)
+                              .submitLabel(.done).onSubmit { writing = false }
+                              .onChange(of: draft.note) { text in
+                                  if text.count > 80 { draft.note = String(text.prefix(80)) }
+                              }
+                          if !draft.note.isEmpty {
+                              Button { draft.note = "" } label: { Image(systemName: "xmark.circle.fill").foregroundColor(.secondary) }
+                                  .accessibilityLabel("清空备注")
+                          }
+                      }.frame(minHeight: 40)
+                  }.padding(.horizontal, 12).background(Color.paper, in: RoundedRectangle(cornerRadius: 16))
+              }
+              private var datePicker: some View {
+                  VStack {
+                      DatePicker("账目日期", selection: $day, in: Dates.limits, displayedComponents: .date)
+                          .datePickerStyle(.graphical)
+                      HStack {
+                          Button("今天") { day = Date(); selectingDay = false }.buttonStyle(ActionStyle(muted: true))
+                          Button("完成") { selectingDay = false }.buttonStyle(ActionStyle())
+                      }
+                  }.padding().presentationDetents([.height(500), .large])
+              }
+              private func fail(_ error: Error) { message = error.localizedDescription; failure = true }
+              private func commit(again: Bool) {
+                  guard let cents = Money.cents(amount), !busy else { return }
+                  busy = true
+                  var row = draft
+                  row.cents = cents; row.day = Dates.key(day)
+                  row.note = row.note.trimmingCharacters(in: .whitespacesAndNewlines)
+                  do {
+                      try db.save(row)
+                      UINotificationFeedbackGenerator().notificationOccurred(.success)
+                      if again {
+                          draft = Entry(day: row.day, tag: row.tag, pocket: row.pocket)
+                          amount = ""; justSaved = true; busy = false
+                      } else {
+                          if !editing { saved() }
+                          dismiss()
+                      }
+                  } catch { busy = false; fail(error) }
+              }
+          }
+
+          struct BudgetView: View {
+              @EnvironmentObject private var db: Ledger
+              @Environment(\.dismiss) private var dismiss
+              @State private var amount: String
+              @State private var failure = false
+              @State private var clearing = false
+              @State private var message = ""
+              init(current: Int?) { _amount = State(initialValue: current.map(Money.plain) ?? "") }
+              var body: some View {
+                  VStack(spacing: 16) {
+                      HStack {
+                          Button("取消") { dismiss() }
+                          Spacer()
+                          Text("月度预算").font(.headline)
+                          Spacer()
+                          Button("移除", role: .destructive) { clearing = true }.disabled(db.budget == nil)
+                      }
+                      ScrollView {
+                          VStack(alignment: .leading, spacing: 18) {
+                              AmountField(text: $amount, label: Dates.caption(db.month) + " · 支出上限（元）").panel()
+                              Text("预算只用于所选月份，所有支出都会计入。收入不抵扣支出。")
+                                  .font(.footnote).foregroundColor(.secondary).padding(.horizontal, 6)
+                              NumberPad(value: $amount)
+                          }
+                      }
+                      Button("保存预算") { if let n = Money.cents(amount) { save(n) } }
+                          .buttonStyle(ActionStyle()).disabled(Money.cents(amount) == nil)
+                  }.padding(20).padding(.top, 10).background(Color.mist.ignoresSafeArea())
+                      .alert("无法更改预算", isPresented: $failure) { Button("知道了") {} } message: { Text(message) }
+                      .confirmationDialog("移除这个月的预算？", isPresented: $clearing, titleVisibility: .visible) {
+                          Button("移除预算", role: .destructive) { save(nil) }
+                      }
+              }
+              private func save(_ amount: Int?) {
+                  do { try db.setBudget(amount); dismiss() }
+                  catch { message = error.localizedDescription; failure = true }
+              }
+          }
+          SWIFT
+      - name: 写入统计图表与搜索
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > Source/Report.swift <<'SWIFT'
+          import SwiftUI
+
+          struct CategorySum: Identifiable {
+              let tag: Tag
+              let value: Int
+              let count: Int
+              var id: Tag { tag }
+              static func summarize(_ rows: [Entry]) -> [CategorySum] {
+                  let groups = Dictionary(grouping: rows, by: { $0.tag })
+                  let values = groups.map { pair in
+                      CategorySum(tag: pair.key, value: pair.value.reduce(0) { $0 + $1.cents }, count: pair.value.count)
+                  }
+                  return values.sorted { a,b in a.value == b.value ? a.tag.rawValue < b.tag.rawValue : a.value > b.value }
+              }
+          }
+
+          struct PeriodSum: Identifiable {
+              let date: Date
+              let value: Int
+              var id: String { Dates.month(date) }
+          }
+
+          struct Report: View {
+              @EnvironmentObject private var db: Ledger
+              @State private var flow = Flow.expense
+              let drill: (Tag) -> Void
+              private var trend: [PeriodSum] {
+                  let dates = (-5...0).map { Dates.move(db.month, $0) }.filter { Dates.limits.contains($0) }
+                  var sums: [String:Int] = [:]
+                  for row in db.book.entries where row.flow == flow { sums[row.month, default: 0] += row.cents }
+                  return dates.map { PeriodSum(date: $0, value: sums[Dates.month($0), default: 0]) }
+              }
+              var body: some View {
+                  let rows = db.monthly.filter { $0.flow == flow }
+                  let parts = CategorySum.summarize(rows)
+                  let total = parts.reduce(0) { $0 + $1.value }
+                  ScrollView {
+                      VStack(spacing: 16) {
+                          Picker("统计类型", selection: $flow) {
+                              ForEach(Flow.allCases) { f in Text(f.rawValue).tag(f) }
+                          }.pickerStyle(.segmented)
+                          TrendPanel(flow: flow, values: trend)
+                          if rows.isEmpty {
+                              BlankPanel(icon: "chart.pie.fill", title: "这个月还没有" + flow.rawValue, hint: "记账后可在这里查看分类占比。")
+                          } else {
+                              breakdown(parts, total: total, count: rows.count)
+                          }
+                      }.padding(.horizontal, 16).padding(.top, 5).padding(.bottom, 24)
+                  }
+              }
+              private func breakdown(_ parts: [CategorySum], total: Int, count: Int) -> some View {
+                  VStack(alignment: .leading, spacing: 14) {
+                      HStack {
+                          Text("分类占比").font(.headline)
+                          Spacer()
+                          Text("点分类看明细").font(.caption).foregroundColor(.secondary)
+                      }
+                      HStack(spacing: 20) {
+                          Donut(parts: parts, total: total).frame(width: 104, height: 104)
+                          VStack(alignment: .leading, spacing: 6) {
+                              Text("共 \(count) 笔 · \(parts.count) 类").font(.caption).foregroundColor(.secondary)
+                              Text(db.show(total)).roundType(22, weight: .bold)
+                              Text("平均每笔 " + db.show(total / max(count, 1))).font(.caption).foregroundColor(.secondary)
+                                  .lineLimit(1).minimumScaleFactor(0.7)
+                          }
+                      }.padding(.vertical, 5)
+                      Divider()
+                      ForEach(parts) { part in
+                          Button { drill(part.tag) } label: {
+                              CategoryRow(part: part, total: total, amount: db.show(part.value))
+                          }.buttonStyle(SoftTap())
+                      }
+                  }.foregroundColor(.ink).panel()
+              }
+          }
+
+          struct Donut: View {
+              let parts: [CategorySum]
+              let total: Int
+              var body: some View {
+                  Canvas { ctx, size in
+                      let center = CGPoint(x: size.width/2, y: size.height/2)
+                      var angle = -90.0
+                      for item in parts {
+                          let arc = 360.0 * Double(item.value) / Double(max(total, 1))
+                          let space = parts.count > 1 ? min(1.5, arc * 0.08) : 0.0
+                          var path = Path()
+                          path.addArc(center: center, radius: min(size.width, size.height)/2 - 10,
+                                      startAngle: .degrees(angle + space), endAngle: .degrees(angle + arc - space), clockwise: false)
+                          ctx.stroke(path, with: .color(item.tag.hue), lineWidth: 17)
+                          angle += arc
+                      }
+                  }.overlay { Image(systemName: "chart.pie.fill").font(.title3).foregroundColor(.jade) }
+                      .accessibilityHidden(true)
+              }
+          }
+
+          struct CategoryRow: View {
+              let part: CategorySum
+              let total: Int
+              let amount: String
+              var body: some View {
+                  let share = Double(part.value) / Double(max(total, 1))
+                  HStack(spacing: 12) {
+                      TagGlyph(tag: part.tag, size: 37)
+                      VStack(spacing: 7) {
+                          HStack(spacing: 7) {
+                              Text(part.tag.rawValue).font(.subheadline.weight(.medium)).lineLimit(1)
+                              Text(String(format: "%.1f%%", share * 100)).font(.caption2).foregroundColor(.secondary)
+                              Spacer(minLength: 2)
+                              Text(amount).roundType(16)
+                          }
+                          ProgressView(value: share).tint(part.tag.hue)
+                      }
+                      Image(systemName: "chevron.right").font(.caption2).foregroundColor(.secondary)
+                  }.contentShape(Rectangle())
+              }
+          }
+
+          struct TrendPanel: View {
+              @EnvironmentObject private var db: Ledger
+              let flow: Flow
+              let values: [PeriodSum]
+              private var peak: Int { max(1, values.map(\.value).max() ?? 0) }
+              private var difference: Int? {
+                  guard values.count > 1, let last = values.last else { return nil }
+                  return last.value - values[values.count-2].value
+              }
+              var body: some View {
+                  VStack(alignment: .leading, spacing: 8) {
+                      HStack {
+                          Text("近半年" + flow.rawValue).font(.headline).foregroundColor(.ink)
+                          Spacer()
+                          Text("点柱形切换月份").font(.caption).foregroundColor(.secondary)
+                      }
+                      Text(db.show(values.last?.value ?? 0)).roundType(29, weight: .bold).foregroundColor(.ink)
+                      if let diff = difference {
+                          Text(diff == 0 ? "与上月持平" : (diff > 0 ? "比上月多 " : "比上月少 ") + db.show(abs(diff)))
+                              .font(.caption).foregroundColor(.secondary)
+                      }
+                      HStack(alignment: .bottom, spacing: 8) {
+                          ForEach(values) { item in
+                              let selected = item.id == db.monthKey
+                              let h = CGFloat(item.value) / CGFloat(peak) * 90
+                              Button { db.month = item.date } label: {
+                                  VStack(spacing: 8) {
+                                      Spacer(minLength: 0)
+                                      RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                          .fill(item.value == 0 ? Color.secondary.opacity(0.18) : Color.jade.opacity(selected ? 1 : 0.35))
+                                          .frame(maxWidth: 25).frame(height: max(3,h))
+                                      Text("\(Dates.cal.component(.month, from: item.date))月").font(.caption.weight(selected ? .bold : .regular))
+                                          .foregroundColor(selected ? Color.jade : Color.secondary)
+                                  }.frame(maxWidth: .infinity, minHeight: 120).contentShape(Rectangle())
+                              }.buttonStyle(SoftTap()).accessibilityLabel(Dates.caption(item.date) + db.show(item.value))
+                          }
+                      }.frame(height: 125)
+                  }.panel()
+              }
+          }
+          SWIFT
+          cat > Source/FinderView.swift <<'SWIFT'
+          import SwiftUI
+
+          struct FinderView: View {
+              @EnvironmentObject private var db: Ledger
+              @Binding var query: String
+              @Binding var category: Tag?
+              @Binding var allMonths: Bool
+              let open: (Entry, Bool) -> Void
+              @FocusState private var writing: Bool
+              private var results: [Entry] {
+                  let key = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                  let rows = allMonths ? db.book.entries : db.monthly
+                  return rows.filter { row in
+                      (category == nil || row.tag == category) && row.matches(key)
+                  }
+              }
+              var body: some View {
+                  let matches = results
+                  let totals = Totals(matches)
+                  VStack(spacing: 12) {
+                      HStack {
+                          Image(systemName: "magnifyingglass").foregroundColor(.secondary)
+                          TextField("搜备注、金额、日期或账户", text: $query).focused($writing).submitLabel(.search)
+                              .onSubmit { writing = false }
+                          if !query.isEmpty {
+                              Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundColor(.secondary) }
+                                  .accessibilityLabel("清除搜索")
+                          }
+                      }.panel(13)
+                      HStack(spacing: 12) {
+                          Picker("时间范围", selection: $allMonths) {
+                              Text("全部月份").tag(true)
+                              Text("所选月").tag(false)
+                          }.pickerStyle(.segmented)
+                          Menu {
+                              Button("全部分类") { category = nil }
+                              ForEach(Flow.allCases) { flow in
+                                  Section(flow.rawValue) {
+                                      ForEach(Tag.choices(flow)) { t in
+                                          Button { category = t } label: { Label(t.rawValue, systemImage: t.symbol) }
+                                      }
+                                  }
+                              }
+                          } label: {
+                              Label(category?.rawValue ?? "分类", systemImage: "line.3.horizontal.decrease.circle")
+                                  .font(.subheadline.weight(.semibold)).fixedSize()
+                          }
+                      }
+                      HStack(spacing: 8) {
+                          Text("\(matches.count) 笔")
+                          Spacer()
+                          Text("收 " + db.show(totals.income)).foregroundColor(.jade)
+                          Text("支 " + db.show(totals.expense)).foregroundColor(.ink)
+                      }.font(.caption.weight(.medium)).lineLimit(1).minimumScaleFactor(0.65).foregroundColor(.secondary)
+                      ScrollView {
+                          LazyVStack(spacing: 14) {
+                              if matches.isEmpty {
+                                  BlankPanel(icon: "magnifyingglass", title: "没有匹配的账目", hint: "换个关键词或调整筛选范围。")
+                              } else { Feed(rows: matches, open: open) }
+                          }.padding(.bottom, 16)
+                      }.scrollDismissesKeyboard(.immediately)
+                  }.padding(.horizontal, 16).padding(.top, 4)
+                      .onChange(of: db.monthKey) { _ in allMonths = false }
+              }
+          }
+          SWIFT
+      - name: 写入备份与恢复界面
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > Source/SettingsView.swift <<'SWIFT'
+          import SwiftUI
+          import UniformTypeIdentifiers
+
+          struct Outbox: FileDocument {
+              static var readableContentTypes: [UTType] { [.json, .commaSeparatedText] }
+              var data: Data
+              init(_ data: Data) { self.data = data }
+              init(configuration: ReadConfiguration) throws {
+                  guard let bytes = configuration.file.regularFileContents else { throw BookError.invalid }
+                  self.data = bytes
+              }
+              func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+                  FileWrapper(regularFileWithContents: data)
+              }
+          }
+
+          struct SettingsView: View {
+              @EnvironmentObject private var db: Ledger
+              let plan: () -> Void
+              @State private var exporting = false
+              @State private var importing = false
+              @State private var report = false
+              @State private var message = ""
+              @State private var file: Outbox?
+              @State private var type = UTType.json
+              @State private var pending: Book?
+              @State private var confirm = false
+              private var fileName: String {
+                  (type == .json ? "青屿备份-" : "青屿明细-") + Dates.key(Date())
+              }
+              var body: some View {
+                  ScrollView {
+                      VStack(alignment: .leading, spacing: 16) {
+                          HStack(spacing: 15) {
+                              Image(systemName: "sun.horizon.fill").font(.title).foregroundColor(.foam)
+                                  .frame(width: 62, height: 62).background(Color.sea, in: RoundedRectangle(cornerRadius: 20))
+                              VStack(alignment: .leading, spacing: 6) {
+                                  Text("青屿记账").font(.title2.bold()).foregroundColor(.ink)
+                                  Text("本机账本  ·  \(db.book.entries.count) 笔  ·  人民币").font(.footnote).foregroundColor(.secondary)
+                              }
+                          }.padding(.vertical, 12)
+                          VStack(spacing: 12) {
+                              Toggle(isOn: $db.masked) { Label("隐藏概览金额", systemImage: "eye.slash") }.tint(.jade)
+                              Divider()
+                              Button(action: plan) {
+                                  HStack {
+                                      Label("月度预算", systemImage: "target")
+                                      Spacer()
+                                      Text(Dates.caption(db.month)).font(.footnote).foregroundColor(.secondary)
+                                      chevron
+                                  }.frame(minHeight: 36)
+                              }.disabled(db.blocked)
+                          }.foregroundColor(.ink).panel()
+                          Text("账本与备份").font(.headline).foregroundColor(.ink)
+                          VStack(spacing: 10) {
+                              item("导出完整备份", "JSON · 包含全部账目和预算", "externaldrive.fill.badge.plus") { prepare(.json) }
+                                  .disabled(db.blocked)
+                              Divider()
+                              item("从备份恢复", "校验 JSON 后，确认替换本机数据", "arrow.down.doc") { importing = true }
+                              Divider()
+                              item("导出表格", "CSV · 所有收支明细，可用表格软件打开", "tablecells") { prepare(.commaSeparatedText) }
+                                  .disabled(db.blocked)
+                          }.panel()
+                          VStack(alignment: .leading, spacing: 9) {
+                              Label("保管好自己的账本", systemImage: "lock.shield.fill").font(.subheadline.bold()).foregroundColor(.jade)
+                              Text("账本保存在本机，应用不联网。换机、卸载或更改自签包名之前，请把 JSON 备份保存到应用之外。导出文件含明文金额与备注，请妥善保管。")
+                                  .font(.footnote).lineSpacing(4).foregroundColor(.secondary)
+                          }.frame(maxWidth: .infinity, alignment: .leading).panel()
+                          tips
+                          Text("青屿记账  1.0").font(.caption).foregroundColor(.secondary).frame(maxWidth: .infinity)
+                      }.padding(16)
+                  }
+                  .fileExporter(isPresented: $exporting, document: file, contentType: type, defaultFilename: fileName) { result in
+                      file = nil
+                      switch result {
+                      case .success: tell("已导出，请妥善保管文件。")
+                      case .failure(let error): tell(error.localizedDescription)
+                      }
+                  }
+                  .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { result in
+                      do {
+                          let url = try result.get()
+                          let access = url.startAccessingSecurityScopedResource()
+                          defer { if access { url.stopAccessingSecurityScopedResource() } }
+                          pending = try Book.read(url)
+                          confirm = true
+                      } catch { tell("未能读取备份：" + error.localizedDescription) }
+                  }
+                  .confirmationDialog("替换整个本机账本？", isPresented: $confirm, titleVisibility: .visible) {
+                      Button("确认替换", role: .destructive) {
+                          guard let book = pending else { return }
+                          do { try db.restore(book); tell("恢复完成，共 \(book.entries.count) 笔。") }
+                          catch { tell("恢复失败：" + error.localizedDescription) }
+                          pending = nil
+                      }
+                      Button("取消", role: .cancel) { pending = nil }
+                  } message: {
+                      Text("备份含 \(pending?.entries.count ?? 0) 笔账目和 \(pending?.budgets.count ?? 0) 个月的预算。恢复后原有数据将被覆盖，不会合并。")
+                  }
+                  .alert("青屿记账", isPresented: $report) { Button("知道了") {} } message: { Text(message) }
+              }
+              private var chevron: some View {
+                  Image(systemName: "chevron.right").font(.caption.bold()).foregroundColor(.secondary)
+              }
+              private var tips: some View {
+                  DisclosureGroup("使用小技巧") {
+                      VStack(alignment: .leading, spacing: 10) {
+                          Text("• 点上方年月快速跳转。记账默认选中当月今天，其他月份默认选中 1 日。")
+                          Text("• 点账目可编辑或删除；长按可复制到今天。记多笔时点「再记一笔」，保留分类、账户和日期。")
+                          Text("• 点统计中的分类可查看明细。搜索支持备注、账户、分类、金额和日期（如 2026-06）。")
+                          Text("• 账户仅用来区分支付方式；月结余是当月收入减支出，不是账户余额。眼睛按钮只隐藏概览和列表金额，不锁定账本。")
+                      }.font(.footnote).lineSpacing(3).foregroundColor(.secondary).padding(.top, 10)
+                  }.foregroundColor(.ink).panel()
+              }
+              private func item(_ title: String, _ detail: String, _ icon: String, action: @escaping () -> Void) -> some View {
+                  Button(action: action) {
+                      HStack(spacing: 12) {
+                          Image(systemName: icon).frame(width: 26).foregroundColor(.jade)
+                          VStack(alignment: .leading, spacing: 4) {
+                              Text(title).font(.body).foregroundColor(.ink)
+                              Text(detail).font(.caption).foregroundColor(.secondary).multilineTextAlignment(.leading)
+                          }
+                          Spacer(minLength: 0); chevron
+                      }.frame(minHeight: 48).contentShape(Rectangle())
+                  }.buttonStyle(SoftTap())
+              }
+              private func tell(_ text: String) { message = text; report = true }
+              private func prepare(_ chosen: UTType) {
+                  do {
+                      let bytes: Data
+                      if chosen == .json { bytes = try db.book.encoded() } else { bytes = db.book.csv() }
+                      type = chosen; file = Outbox(bytes); exporting = true
+                  } catch { tell(error.localizedDescription) }
+              }
+          }
+          SWIFT
+      - name: 运行核心逻辑自检
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > QA/main.swift <<'SWIFT'
+          import Foundation
+
+          func check(_ ok: Bool, _ name: String) {
+              if !ok { fatalError("检查失败：" + name) }
+          }
+          func runChecks() throws {
+              check(Money.cents("0.01") == 1, "一分")
+              check(Money.cents("12.3") == 1230 && Money.cents("100.") == 10000, "小数位")
+              for value in ["", "0", "0.00", "1.234", "-1", "3.4.5", "a", "1000000000", "1.1x"] {
+                  check(Money.cents(value) == nil, "拒绝非法金额 " + value)
+              }
+              check(Money.cents(Money.plain(Money.limit)) == Money.limit, "上限")
+              check(Money.show(-123456789) == "−¥1,234,567.89", "千位分隔")
+              check(Money.show(10, true) == "••••", "金额遮挡")
+              var digits = ""
+              for key in "00..256←3" { digits = Money.enter(String(key), into: digits) }
+              check(digits == "0.23", "数字键盘")
+              let leap = Dates.read("2024-02-29")!
+              check(Dates.key(leap) == "2024-02-29" && Dates.read("2025-02-29") == nil, "闰年")
+              check(Dates.read("2026-02-31") == nil && Dates.read("2026-13-01") == nil, "非法日期")
+              check(Dates.month(Dates.move(leap, -2)) == "2023-12", "跨年")
+              check(Dates.month(Dates.move(leap, 1)) == "2024-03", "跨月")
+              var book = Book()
+              let a = Entry(day: "2024-02-29", tag: .salary, pocket: .bank, cents: 100000)
+              var b = Entry(day: "2024-02-28", tag: .meal, pocket: .alipay, cents: 1650, note: "午餐,\"特惠\"")
+              let c = Entry(day: "2024-03-01", tag: .commute, pocket: .wechat, cents: 250, note: "=1+2")
+              for row in [a,b,c] { book.put(row) }
+              check(book.rows("2024-02").count == 2 && Totals(book.rows("2024-02")).net == 98350, "月度结余")
+              check(b.matches("16.50") && b.matches("餐饮") && b.matches("午餐") && b.matches("支付宝"), "查找")
+              check(b.copiedToday().id != b.id, "复制")
+              b.cents = 2150
+              book.put(b)
+              check(book.entries.count == 3 && Totals(book.entries).expense == 2400, "原地编辑")
+              check(DayGroup.make(book.entries).first?.id == "2024-03-01", "按日排序")
+              book.budgets["2024-02"] = 123400
+              let json = try book.encoded()
+              let restored = try Book.decode(json)
+              check(restored == book, "JSON 还原")
+              let csv = String(decoding: book.csv(), as: UTF8.self)
+              check(csv.contains("\"午餐,\"\"特惠\"\"\"") && csv.contains("\"'=1+2\""), "表格转义")
+              var bad = book
+              bad.entries.append(a)
+              check((try? Book.decode(bad.encoded())) == nil, "拒绝重复记录")
+              bad = book; bad.entries[0].cents = 0
+              check((try? Book.decode(bad.encoded())) == nil, "拒绝零金额备份")
+              bad = book; bad.budgets["2024-13"] = 50
+              check((try? Book.decode(bad.encoded())) == nil, "拒绝错误月份")
+              check((try? Book.decode(Data("{}".utf8))) == nil, "拒绝无效备份")
+              print("✓ 金额、录入、日期、收支、编辑、搜索、备份和 CSV 检查通过")
+          }
+          try runChecks()
+          SWIFT
+          xcodebuild -version
+          xcrun --sdk macosx swiftc -swift-version 5 Source/Core.swift QA/main.swift -o QA/check
+          QA/check
+      - name: 编译 iPhone 真机应用，打包并验证 IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p Payload/Qingyu.app
+          app=Payload/Qingyu.app
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          export QY_SDK=$(xcrun --sdk iphoneos --show-sdk-version)
+          export QY_BUILD=$(xcrun --sdk iphoneos --show-sdk-build-version)
+          export QY_TOOLCHAIN=$(xcodebuild -version | awk '/^Build version/{print $3}')
+          # 仅编译真机 arm64；不导入描述文件，不需要签名身份。
+          xcrun --sdk iphoneos swiftc -sdk "$sdk" -target arm64-apple-ios16.0 -swift-version 5 \
+            -parse-as-library -module-name Qingyu -whole-module-optimization -Osize \
+            -Xlinker -dead_strip \
+            -Xlinker -rpath -Xlinker '@executable_path/Frameworks' \
+            Source/*.swift -o "$app/Qingyu"
+          chmod 755 "$app/Qingyu"
+          # 若链接器自动生成临时签名，在打包前去掉该临时签名。
+          if /usr/bin/codesign -d "$app/Qingyu" >/dev/null 2>&1; then
+            /usr/bin/codesign --remove-signature "$app/Qingyu"
+          fi
+          xcrun lipo "$app/Qingyu" -verify_arch arm64
+          xcrun vtool -show-build "$app/Qingyu"
+          python3 - <<'PY'
+          import math, pathlib, plistlib, os, struct, zlib
+          app = pathlib.Path('Payload/Qingyu.app')
+          # 原创「日落海湾与账本」图标。用标准库生成不透明 RGB PNG，无外部素材。
+          def mix(a, b, t):
+              return tuple(x + (y-x)*t for x, y in zip(a,b))
+          def box(x,y,cx,cy,w,h,r):
+              dx = max(0, abs(x-cx)-w/2+r)
+              dy = max(0, abs(y-cy)-h/2+r)
+              return dx*dx+dy*dy <= r*r
+          def colour(x,y):
+              col = mix((17,61,73),(5,137,119),0.45*x+0.55*(1-y))
+              if box(x,y,.492,.532,.666,.612,.137): col = (8,76,78)
+              if box(x,y,.500,.507,.662,.612,.133):
+                  col = mix((238,255,238),(166,236,205),y)
+                  if box(x,y,.515,.506,.558,.524,.095):
+                      col = mix((8,91,88),(11,159,130),x)
+                      if (x-.619)**2+(y-.399)**2 < .085**2: col = (255,220,142)
+                      if y > .543+.059*math.sin(13*x-.8): col = (126,222,181)
+                      if y > .637+.043*math.sin(11*x+.2): col = (220,251,220)
+              for pos in (.374,.487,.600):
+                  if box(x,y,.198,pos,.121,.042,.020): col = (230,255,236)
+              return col
+          def chunk(key, data):
+              return struct.pack('>I',len(data))+key+data+struct.pack('>I',zlib.crc32(key+data))
+          def png(n):
+              raw = bytearray()
+              for j in range(n):
+                  raw.append(0)
+                  for i in range(n):
+                      samples = [colour((i+u)/n,(j+v)/n) for u in (.16,.5,.84) for v in (.16,.5,.84)]
+                      raw.extend(round(sum(p)/9) for p in zip(*samples))
+              header = struct.pack('>IIBBBBB',n,n,8,2,0,0,0)
+              return b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR',header) + chunk(b'IDAT',zlib.compress(raw,9)) + chunk(b'IEND',b'')
+          icons = []
+          for pt in (20,29,40,60):
+              name = 'AppIcon%d' % pt
+              icons.append(name)
+              for scale in (2,3):
+                  (app / (name+'@%dx.png' % scale)).write_bytes(png(pt*scale))
+          info = {
+              'CFBundleDevelopmentRegion': 'zh_CN', 'CFBundleLocalizations': ['zh-Hans'],
+              'CFBundleDisplayName': '青屿记账', 'CFBundleName': 'Qingyu', 'CFBundleExecutable': 'Qingyu',
+              'CFBundleIdentifier': 'com.qingyu.pocketledger', 'CFBundleInfoDictionaryVersion': '6.0',
+              'CFBundlePackageType': 'APPL', 'CFBundleShortVersionString': '1.0', 'CFBundleVersion': '1',
+              'CFBundleSupportedPlatforms': ['iPhoneOS'], 'MinimumOSVersion': '16.0',
+              'DTPlatformName': 'iphoneos', 'DTPlatformVersion': os.environ['QY_SDK'],
+              'DTSDKName': 'iphoneos'+os.environ['QY_SDK'], 'DTSDKBuild': os.environ['QY_BUILD'],
+              'DTPlatformBuild': os.environ['QY_BUILD'], 'DTXcodeBuild': os.environ['QY_TOOLCHAIN'],
+              'LSRequiresIPhoneOS': True, 'UIDeviceFamily': [1], 'UIRequiredDeviceCapabilities': ['arm64'],
+              'UILaunchScreen': {}, 'UISupportedInterfaceOrientations': ['UIInterfaceOrientationPortrait'],
+              'UIApplicationSceneManifest': {'UIApplicationSupportsMultipleScenes': False, 'UISceneConfigurations': {}},
+              'CFBundleIcons': {'CFBundlePrimaryIcon': {'CFBundleIconFiles': icons, 'UIPrerenderedIcon': True}},
+              'CFBundleIconFiles': icons, 'ITSAppUsesNonExemptEncryption': False
+          }
+          (app/'Info.plist').write_bytes(plistlib.dumps(info))
+          privacy = {'NSPrivacyTracking': False, 'NSPrivacyTrackingDomains': [], 'NSPrivacyCollectedDataTypes': [],
+                     'NSPrivacyAccessedAPITypes': [{'NSPrivacyAccessedAPIType':'NSPrivacyAccessedAPICategoryUserDefaults',
+                                                  'NSPrivacyAccessedAPITypeReasons':['CA92.1']}]}
+          (app/'PrivacyInfo.xcprivacy').write_bytes(plistlib.dumps(privacy))
+          (app/'PkgInfo').write_bytes(b'APPL????')
+          PY
+          plutil -lint "$app/Info.plist"
+          plutil -lint "$app/PrivacyInfo.xcprivacy"
+          # 每次重建新归档，防止混入旧文件。保留可执行权限和标准 Payload 目录。
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile, ZIP_DEFLATED
+          import plistlib, stat, struct
+          out = 'Qingyu-unsigned.ipa'
+          root = Path('Payload/Qingyu.app')
+          with ZipFile(out,'w',compression=ZIP_DEFLATED) as z:
+              for p in sorted(root.iterdir()):
+                  if p.is_file() and p.name in ('Qingyu','Info.plist','PrivacyInfo.xcprivacy','PkgInfo'):
+                      z.write(p,p.as_posix())
+                  elif p.is_file() and p.match('AppIcon*.png'):
+                      z.write(p,p.as_posix())
+          with ZipFile(out) as z:
+              assert z.testzip() is None
+              base = 'Payload/Qingyu.app/'
+              assert all(n.startswith(base) for n in z.namelist())
+              info = plistlib.loads(z.read(base+'Info.plist'))
+              path = base + info['CFBundleExecutable']
+              assert (z.getinfo(path).external_attr >> 16) & stat.S_IXUSR
+              raw = z.read(path)
+              magic,cpu,sub,kind,ncmds = struct.unpack_from('<5I',raw)
+              assert (magic,cpu,kind) == (0xfeedfacf,0x0100000c,2), 'not an arm64 Mach-O executable'
+              offset = 32
+              ios = False
+              for _ in range(ncmds):
+                  cmd,size = struct.unpack_from('<II',raw,offset)
+                  if cmd == 0x32:
+                      platform,minimum = struct.unpack_from('<II',raw,offset+8)
+                      ios = (platform == 2 and minimum == 0x100000)
+                  assert cmd != 0x1d, 'unexpected signature'
+                  offset += size
+              assert ios, 'expected iPhoneOS 16.0 (not simulator)'
+              for scale in (2,3):
+                  icon = z.read(base+'AppIcon60@%dx.png' % scale)
+                  assert struct.unpack_from('>II',icon,16) == (60*scale,60*scale)
+              print('✓',out,info['CFBundleDisplayName'],'iPhone arm64 / iOS 16.0+ / unsigned /',Path(out).stat().st_size,'bytes')
+          PY
+      - name: 上传未签名 IPA（无需解压）
+        uses: actions/upload-artifact@v7
+        with:
+          path: Qingyu-unsigned.ipa
+          if-no-files-found: error
+          archive: false
+          retention-days: 14
