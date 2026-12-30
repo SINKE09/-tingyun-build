@@ -12,7 +12,7 @@ on:
 permissions: {}
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 20
     steps:
       - name: 写入金额、账本与导入导出逻辑
@@ -1613,4 +1613,4 @@ jobs:
           if-no-files-found: error
           archive: false
           retention-days: 14
-# retrigger 2026-12-30 19:22 UTC
+# retrigger2 2026-12-30 19:53 UTC
