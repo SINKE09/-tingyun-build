@@ -18,6 +18,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p Source
           cat > Source/Core.swift <<'SWIFT'
           import Foundation
 
@@ -4275,6 +4276,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p Widget
           cat > Widget/YumiWidget.swift <<'SWIFT'
           import WidgetKit
           import SwiftUI
@@ -4532,6 +4534,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p QA
           cat > QA/main.swift <<'SWIFT'
           import Foundation
 
