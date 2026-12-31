@@ -1064,7 +1064,7 @@ jobs:
               }
 
               func lastCategory(flow: Flow) -> Category {
-                  for e in book.entries where flow(of: e) == flow {
+                  for e in book.entries where self.flow(of: e) == flow {
                       if let hit = book.categories.first(where: { $0.id == e.categoryID }) { return hit }
                   }
                   return categories(flow).first ?? Category.uncategorized(flow)
@@ -1346,9 +1346,14 @@ jobs:
                           if f == .income { income += e.cents } else { expense += e.cents }
                       }
                       if e.day == today && f == .expense { todayExpense += e.cents }
-                      top.append(e)
-                      top.sort { $0.day > $1.day }
-                      if top.count > 4 { top.removeLast() }
+                      if top.count < 4 {
+                          top.append(e)
+                          top.sort { ($0.day, $1.id.uuidString) > ($1.day, $0.id.uuidString) }
+                      } else if let last = top.last, (e.day, e.id.uuidString) > (last.day, last.id.uuidString) {
+                          top.append(e)
+                          top.sort { ($0.day, $1.id.uuidString) > ($1.day, $0.id.uuidString) }
+                          top.removeLast()
+                      }
                   }
                   let recent: [WidgetRow] = top.map { e in
                       let cat = category(for: e)
@@ -1621,7 +1626,7 @@ jobs:
                       }
                   }
                   .onReceive(NotificationCenter.default.publisher(for: .yumiNewEntry)) { _ in
-                      Shared.consumePendingNewEntry()
+                      _ = Shared.consumePendingNewEntry()
                       openNew()
                   }
                   .onChange(of: phase) { next in
@@ -3996,7 +4001,7 @@ jobs:
                           try db.addCategory(name: name, symbol: symbol, color: color, flow: flow)
                       }
                       dismiss()
-                  } catch { error = error.localizedDescription }
+                  } catch let err { error = err.localizedDescription }
               }
 
               private func remove() {
@@ -4004,7 +4009,7 @@ jobs:
                   do {
                       try db.deleteCategory(original.id)
                       dismiss()
-                  } catch { error = error.localizedDescription }
+                  } catch let err { error = err.localizedDescription }
               }
           }
 
@@ -4213,7 +4218,7 @@ jobs:
                           try db.addPocket(name: name, symbol: symbol, color: color)
                       }
                       dismiss()
-                  } catch { error = error.localizedDescription }
+                  } catch let err { error = err.localizedDescription }
               }
 
               private func remove() {
@@ -4221,7 +4226,7 @@ jobs:
                   do {
                       try db.deletePocket(original.id)
                       dismiss()
-                  } catch { error = error.localizedDescription }
+                  } catch let err { error = err.localizedDescription }
               }
           }
           SWIFT
